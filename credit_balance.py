@@ -235,6 +235,43 @@ def send_text(text: str):
         requests.post(url, data={"chat_id": chat_id, "text": text[i:i + 3500]}, timeout=15)
 
 
+CACHE_CSV = "data/credit_balance.csv"  # 성공할 때마다 저장, 협회 사이트가 막히면 이걸로 차트
+
+
+def site_status() -> str:
+    """ok / maintenance(점검 공지) / unreachable(접속 안 됨)"""
+    for attempt in range(2):
+        try:
+            r = requests.get(URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+            body = r.content.decode("utf-8", "ignore")
+            if "서비스 중단 안내" in body or "Scheduled maintenance" in body:
+                return "maintenance"
+            return "ok"
+        except Exception as e:
+            print(f"[FreeSIS 사전 확인 {attempt + 1}회 실패] {e}")
+    return "unreachable"
+
+
+def save_cache(dates, yga_vals, kosdaq_vals):
+    os.makedirs(os.path.dirname(CACHE_CSV), exist_ok=True)
+    with open(CACHE_CSV, "w", encoding="utf-8") as f:
+        f.write("date,kospi,kosdaq\n")
+        for d, a, b in zip(dates, yga_vals, kosdaq_vals):
+            f.write(f"{d.isoformat()},{a},{b}\n")
+
+
+def load_cache():
+    if not os.path.exists(CACHE_CSV):
+        return None
+    dates, a, b = [], [], []
+    with open(CACHE_CSV, encoding="utf-8") as f:
+        next(f)
+        for line in f:
+            d, x, y = line.strip().split(",")
+            dates.append(datetime.date.fromisoformat(d)); a.append(int(x)); b.append(int(y))
+    return (dates, a, b) if dates else None
+
+
 def main():
     today = kst_today()
     off = holiday_name(today)
@@ -242,10 +279,30 @@ def main():
         print(f"{today} {off}이라 전송 생략")
         return
 
+    status = site_status()
+    if status != "ok":
+        why = "전산 점검 중" if status == "maintenance" else "접속이 안 돼서"
+        cached = load_cache()
+        if not cached:
+            send_text(f"신용잔고: 금융투자협회 FreeSIS가 {why} 오늘은 보내지 못했어요. "
+                      "사이트가 다시 열리면 다음 실행부터 자동으로 와요.")
+            print(f"FreeSIS {status}, 저장본 없음 → 안내만 보냄")
+            return
+        dates, yga_vals, kosdaq_vals = cached
+        setup_korean_font()
+        plot_combined(dates, [("신용거래융자 · 유가증권", yga_vals), ("신용거래융자 · 코스닥", kosdaq_vals)],
+                      CHART_PATH)
+        send_photo(CHART_PATH, caption=(
+            f"신용거래융자 유가증권 · 코스닥 {dates[0]:%Y/%m/%d} ~ {dates[-1]:%Y/%m/%d}\n"
+            f"⚠️ 금융투자협회 FreeSIS가 {why} 마지막 저장본({dates[-1]:%m/%d})으로 보냈어요"))
+        print(f"FreeSIS {status} → 저장본으로 발송")
+        return
+
     print("엑셀 다운로드 중...")
     try:
         download_excel()
         dates, yga_vals, kosdaq_vals = parse_xlsx()
+        save_cache(dates, yga_vals, kosdaq_vals)
     except Exception as e:
         send_text(f"신용잔고 캡처 실패: {e}")
         if os.path.exists(DEBUG_DUMP):
