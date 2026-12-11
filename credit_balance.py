@@ -1,180 +1,92 @@
 """
-credit_balance.py v3
+credit_balance.py v4
 ──────────────────────
-신용공여 잔고 추이(KOFIA FreeSIS) 엑셀 다운로드 후 차트 생성, 텔레그램 전송
-- 페이지가 Angular 기반이라 숫자는 화면의 엑셀 다운로드 버튼을 직접 클릭해서 받음
-- 받은 엑셀의 신용거래융자 유가증권/코스닥 컬럼으로 matplotlib 차트 생성
-- 매일 오후 4시 30분 KST 텔레그램 전송 (주말, 공휴일 제외)
+신용공여 잔고 추이 → 차트 → 텔레그램
+- 2026-12: 금융투자협회 FreeSIS가 해외 서버(GitHub) 접속을 막아서
+  공공데이터포털 '금융위원회_금융투자협회종합통계정보' API(신용공여잔고추이)로 바꿈
+- 인증키: GitHub Secret DATA_GO_KR_KEY (data.go.kr에서 무료 발급)
+- API는 다음 영업일 오후 1시 이후 갱신이라 보통 전일자까지 나옴
+- 평일 16:30 KST 텔레그램 전송 (주말, 공휴일 제외)
 """
-import os, re, datetime
+import os, datetime
+from urllib.parse import unquote
 import requests
-import openpyxl
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 import matplotlib.font_manager as fm
-from playwright.sync_api import sync_playwright
 
 from kr_calendar import holiday_name, kst_today
 
 # 수동 실행 테스트용, 휴일에도 발송
 FORCE_SEND = os.environ.get("FORCE_SEND", "").lower() in ("1", "true", "yes")
 
-URL = "https://freesis.kofia.or.kr/stat/FreeSIS.do?parentDivId=MSIS10000000000000&serviceId=STATSCU0100000070"
-XLSX_PATH = "/tmp/credit_balance.xlsx"
-CHART_PATH = "/tmp/chart_credit.png"
-DEBUG_SHOT = "/tmp/debug_page.png"
-DEBUG_DUMP = "/tmp/debug_elements.txt"
-
-# 실패 시 후보가 될 만한 요소들을 텍스트로 그대로 긁어오는 JS, 스크린샷보다 훨씬 정확함
-DUMP_JS = """
-() => {
-    const els = Array.from(document.querySelectorAll(
-        'img, button, a, i, [role="button"], span[class*="ico"], div[class*="btn"], div[class*="excel" i]'
-    ));
-    return els.map(el => {
-        const cls = (el.className && typeof el.className === 'string') ? el.className : '';
-        const title = el.title || '';
-        const alt = el.getAttribute('alt') || '';
-        const aria = el.getAttribute('aria-label') || '';
-        const src = el.getAttribute('src') || '';
-        const text = (el.innerText || '').trim().slice(0, 15);
-        if (!cls && !title && !alt && !aria && !src && !text) return null;
-        return `${el.tagName}|cls=${cls}|title=${title}|alt=${alt}|aria=${aria}|src=${src}|text=${text}`;
-    }).filter(Boolean).slice(0, 120).join('\\n');
-}
-"""
-
-# 엑셀 다운로드 버튼 후보 셀렉터, 위에서부터 순서대로 시도
-# 실제 버튼의 title 속성은 "EXCEL저장" (영문 EXCEL) 이었음, 확인 완료
-EXCEL_BUTTON_SELECTORS = [
-    "[title='EXCEL저장']",
-    "[title*='EXCEL']",
-    "[title*='excel' i]",
-    "[title*='엑셀']",
-    "[aria-label*='엑셀']",
-    "[alt*='엑셀']",
-    "img[src*='excel']",
-    "img[src*='xls']",
-    "[class*='excel']",
-    "[class*='Excel']",
-    "button:has-text('엑셀')",
-    "a:has-text('엑셀')",
-]
+API_URL = ("https://apis.data.go.kr/1160100/service/GetKofiaStatisticsInfoService"
+           "/getGrantingOfCreditBalanceInfo")
+CHART_PATH = os.environ.get("CHART_PATH", "/tmp/chart_credit.png")
+PERIOD_DAYS = 183  # 6개월
 
 
-# ── 조회기간 변경 ────────────────────────────────────────────────────────
+# ── 데이터 받기 ──────────────────────────────────────────────────────────
 
-def set_period_6months(page):
-    """조회기간을 6개월로 바꾸고 조회 버튼 클릭, 실패하면 기본 기간으로 진행"""
-    try:
-        # title 속성이 콤보박스마다 일정하지 않아서, 현재 표시값으로 대상을 찾음
-        combos = page.locator("div.cl-combobox")
-        target = None
-        for i in range(combos.count()):
-            c = combos.nth(i)
+def service_key() -> str:
+    key = os.environ.get("DATA_GO_KR_KEY", "").strip()
+    if not key:
+        raise RuntimeError("DATA_GO_KR_KEY 미설정 (공공데이터포털 인증키)")
+    # 포털의 '인코딩' 키를 넣어도 되게 한 번 풀어줌
+    return unquote(key)
+
+
+def fetch_api() -> tuple:
+    """최근 6개월 신용거래융자 (날짜, 유가증권, 코스닥), 단위 백만원"""
+    begin = (kst_today() - datetime.timedelta(days=PERIOD_DAYS)).strftime("%Y%m%d")
+    params = {"serviceKey": service_key(), "resultType": "json",
+              "numOfRows": 500, "pageNo": 1, "beginBasDt": begin}
+    last_err = None
+    for attempt in range(3):
+        try:
+            r = requests.get(API_URL, params=params, timeout=30)
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
             try:
-                if "개월" in c.inner_text():
-                    target = c
-                    break
-            except Exception:
-                continue
+                data = r.json()
+            except ValueError:
+                # 인증키 오류 등은 XML로 옴
+                raise RuntimeError(f"응답이 JSON이 아님: {r.text[:300]}")
+            header = data["response"]["header"]
+            if header.get("resultCode") != "00":
+                raise RuntimeError(f"API 오류 {header.get('resultCode')}: {header.get('resultMsg')}")
+            items = data["response"]["body"].get("items") or {}
+            items = items.get("item", []) if isinstance(items, dict) else items
+            if isinstance(items, dict):
+                items = [items]
+            break
+        except Exception as e:
+            last_err = e
+            print(f"[API {attempt + 1}회 실패] {e}")
+    else:
+        raise last_err
 
-        if target is None:
-            send_text("조회기간 콤보박스를 못 찾음, 기본 기간으로 진행")
-            return
-
-        target.click()
-        page.wait_for_timeout(800)
-        page.get_by_text("6개월", exact=True).first.click(timeout=10000)
-        page.wait_for_timeout(500)
-
-        page.get_by_text("조회", exact=True).first.click(timeout=10000)
-        page.wait_for_load_state("networkidle", timeout=15000)
-        page.wait_for_timeout(2500)
-
-        selected = target.inner_text().strip()
-        print(f"조회기간 선택값: {selected}")
-        if "6개월" not in selected:
-            send_text(f"조회기간이 6개월로 안 바뀜, 현재값: {selected}")
-    except Exception as e:
-        print(f"[조회기간 변경 실패, 기본 기간으로 진행] {e}")
-        send_text(f"조회기간 6개월 변경 실패, 기본 기간으로 진행함: {e}")
-
-
-# ── 엑셀 다운로드 ────────────────────────────────────────────────────────
-
-def download_excel() -> None:
-    with sync_playwright() as p:
-        browser = p.chromium.launch()
-        page = browser.new_page(viewport={"width": 1400, "height": 1200})
-        # FreeSIS가 가끔 느려서 30초 안에 안 열림 → 60초씩 최대 3번 시도
-        for attempt in range(3):
-            try:
-                # networkidle은 사이트가 통신을 계속하면 영영 안 끝날 수 있어 뼈대만 뜨면 진행
-                page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-                try:
-                    page.wait_for_load_state("networkidle", timeout=15000)
-                except Exception:
-                    pass
-                break
-            except Exception as e:
-                print(f"[FreeSIS 접속 {attempt + 1}회 실패] {e}")
-                if attempt == 2:
-                    raise
-                page.wait_for_timeout(15000)
-        page.wait_for_timeout(3000)  # 데이터 로딩 대기
-
-        set_period_6months(page)
-
-        # 버튼이 늦게 뜰 수 있어서 1초 간격으로 최대 10번 재시도
-        button = None
-        for _ in range(10):
-            for sel in EXCEL_BUTTON_SELECTORS:
-                loc = page.locator(sel)
-                if loc.count() > 0 and loc.first.is_visible():
-                    button = loc.first
-                    break
-            if button:
-                break
-            page.wait_for_timeout(1000)
-
-        if button is None:
-            dump = page.evaluate(DUMP_JS)
-            with open(DEBUG_DUMP, "w", encoding="utf-8") as f:
-                f.write(dump)
-            page.screenshot(path=DEBUG_SHOT, full_page=True)
-            browser.close()
-            raise RuntimeError("엑셀 다운로드 버튼을 찾지 못함")
-
-        with page.expect_download(timeout=20000) as download_info:
-            button.click()
-        download_info.value.save_as(XLSX_PATH)
-        browser.close()
-
-
-# ── 엑셀 파싱 ────────────────────────────────────────────────────────────
-
-def parse_xlsx() -> tuple:
-    wb = openpyxl.load_workbook(XLSX_PATH, data_only=True)
-    ws = wb.active
-
-    rows = []
-    date_pattern = re.compile(r"\d{4}/\d{2}/\d{2}")
-    for row in ws.iter_rows(values_only=True):
-        if not row or not row[0] or not date_pattern.match(str(row[0])):
+    rows = {}
+    for it in items:
+        try:
+            d = datetime.datetime.strptime(str(it["basDt"]), "%Y%m%d").date()
+            rows[d] = (float(it["crdTrFingScrs"]), float(it["crdTrFingKosdaq"]))
+        except (KeyError, ValueError, TypeError):
             continue
-        d = datetime.datetime.strptime(str(row[0]), "%Y/%m/%d").date()
-        yga = int(str(row[2]).replace(",", ""))      # 신용거래융자 유가증권
-        kosdaq = int(str(row[3]).replace(",", ""))   # 신용거래융자 코스닥
-        rows.append((d, yga, kosdaq))
+    if not rows:
+        raise RuntimeError("API 응답에 데이터가 없음")
 
-    rows.sort(key=lambda x: x[0])
-    dates = [r[0] for r in rows]
-    yga_vals = [r[1] for r in rows]
-    kosdaq_vals = [r[2] for r in rows]
-    return dates, yga_vals, kosdaq_vals
+    dates = sorted(rows)
+    yga = [rows[d][0] for d in dates]
+    kosdaq = [rows[d][1] for d in dates]
+    # 협회 화면 기준(백만원)에 맞춤: 원 단위로 오면 백만원으로 환산
+    scale = 1_000_000 if max(yga) > 1e10 else 1
+    yga = [round(v / scale) for v in yga]
+    kosdaq = [round(v / scale) for v in kosdaq]
+    print(f"API {len(dates)}건 ({dates[0]} ~ {dates[-1]}), 단위 환산 ÷{scale}")
+    return dates, yga, kosdaq
 
 
 # ── 차트 생성 ────────────────────────────────────────────────────────────
@@ -235,21 +147,7 @@ def send_text(text: str):
         requests.post(url, data={"chat_id": chat_id, "text": text[i:i + 3500]}, timeout=15)
 
 
-CACHE_CSV = "data/credit_balance.csv"  # 성공할 때마다 저장, 협회 사이트가 막히면 이걸로 차트
-
-
-def site_status() -> str:
-    """ok / maintenance(점검 공지) / unreachable(접속 안 됨)"""
-    for attempt in range(2):
-        try:
-            r = requests.get(URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-            body = r.content.decode("utf-8", "ignore")
-            if "서비스 중단 안내" in body or "Scheduled maintenance" in body:
-                return "maintenance"
-            return "ok"
-        except Exception as e:
-            print(f"[FreeSIS 사전 확인 {attempt + 1}회 실패] {e}")
-    return "unreachable"
+CACHE_CSV = "data/credit_balance.csv"  # 성공할 때마다 저장, API가 실패하면 이걸로 차트
 
 
 def save_cache(dates, yga_vals, kosdaq_vals):
@@ -268,7 +166,7 @@ def load_cache():
         next(f)
         for line in f:
             d, x, y = line.strip().split(",")
-            dates.append(datetime.date.fromisoformat(d)); a.append(int(x)); b.append(int(y))
+            dates.append(datetime.date.fromisoformat(d)); a.append(int(float(x))); b.append(int(float(y)))
     return (dates, a, b) if dates else None
 
 
@@ -279,61 +177,31 @@ def main():
         print(f"{today} {off}이라 전송 생략")
         return
 
-    status = site_status()
-    if status != "ok":
-        why = "전산 점검 중" if status == "maintenance" else "접속이 안 돼서"
+    setup_korean_font()
+    try:
+        dates, yga_vals, kosdaq_vals = fetch_api()
+        save_cache(dates, yga_vals, kosdaq_vals)
+        warn = ""
+    except Exception as e:
+        print(f"[API 실패] {e}")
         cached = load_cache()
         if not cached:
-            send_text(f"신용잔고: 금융투자협회 FreeSIS가 {why} 오늘은 보내지 못했어요. "
-                      "사이트가 다시 열리면 다음 실행부터 자동으로 와요.")
-            print(f"FreeSIS {status}, 저장본 없음 → 안내만 보냄")
+            send_text(f"신용잔고: 공공데이터포털 API에서 못 받아와서 오늘은 보내지 못했어요.\n({e})")
             return
         dates, yga_vals, kosdaq_vals = cached
-        setup_korean_font()
-        plot_combined(dates, [("신용거래융자 · 유가증권", yga_vals), ("신용거래융자 · 코스닥", kosdaq_vals)],
-                      CHART_PATH)
-        send_photo(CHART_PATH, caption=(
-            f"신용거래융자 유가증권 · 코스닥 {dates[0]:%Y/%m/%d} ~ {dates[-1]:%Y/%m/%d}\n"
-            f"⚠️ 금융투자협회 FreeSIS가 {why} 마지막 저장본({dates[-1]:%m/%d})으로 보냈어요"))
-        print(f"FreeSIS {status} → 저장본으로 발송")
-        return
+        warn = f"\n⚠️ API에서 못 받아와서 마지막 저장본({dates[-1]:%m/%d})으로 보냈어요"
 
-    print("엑셀 다운로드 중...")
-    try:
-        download_excel()
-        dates, yga_vals, kosdaq_vals = parse_xlsx()
-        save_cache(dates, yga_vals, kosdaq_vals)
-    except Exception as e:
-        send_text(f"신용잔고 캡처 실패: {e}")
-        if os.path.exists(DEBUG_DUMP):
-            with open(DEBUG_DUMP, encoding="utf-8") as f:
-                send_text(f.read())
-        if os.path.exists(DEBUG_SHOT):
-            send_photo(DEBUG_SHOT, caption="실패 시점 화면")
-        raise
-
-    print(f"데이터 {len(dates)}건 확보, 차트 생성 중...")
-    setup_korean_font()
     plot_combined(
         dates,
-        [("신용거래융자 · 유가증권", yga_vals), ("신용거래융자 · 코스닥", kosdaq_vals)],
+        [("신용거래융자 · 유가증권 (백만원)", yga_vals), ("신용거래융자 · 코스닥 (백만원)", kosdaq_vals)],
         CHART_PATH,
     )
 
     latest = dates[-1]
-    start = dates[0].strftime("%Y/%m/%d")
-    end = latest.strftime("%Y/%m/%d")
-
-    # 실행이 밀리거나 공휴일이라 데이터가 안 올라온 경우를 캡션에 그대로 표기
-    gap = (kst_today() - latest).days
-    if gap <= 0:
-        note = ""
-    elif gap == 1:
-        note = " (전일자 기준)"
-    else:
-        note = f" (최신 데이터 {gap}일 전)"
-
-    send_photo(CHART_PATH, caption=f"신용거래융자 유가증권 · 코스닥 {start} ~ {end}{note}")
+    gap = (today - latest).days
+    note = "" if gap <= 0 else " (전일자 기준)" if gap == 1 else f" (최신 데이터 {gap}일 전)"
+    send_photo(CHART_PATH, caption=(
+        f"신용거래융자 유가증권 · 코스닥 {dates[0]:%Y/%m/%d} ~ {latest:%Y/%m/%d}{note}{warn}"))
     print("완료")
 
 

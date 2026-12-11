@@ -33,15 +33,13 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
-          pip install playwright openpyxl matplotlib
-
-      - name: Install Chromium
-        run: playwright install --with-deps chromium
+          pip install matplotlib
 
       - name: Run credit balance capture
         env:
           TELEGRAM_TOKEN:   ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DATA_GO_KR_KEY:   ${{ secrets.DATA_GO_KR_KEY }}
           FORCE_SEND:       ${{ inputs.force }}
         run: python credit_balance.py
 
